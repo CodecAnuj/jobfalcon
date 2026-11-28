@@ -19,11 +19,8 @@ import {
   Bookmark,
   XCircle,
   Check,
-  Undo2,
-  Filter,
   Sparkles,
   AlertCircle,
-  Info,
   X,
   Layers,
   ThumbsDown,
@@ -134,10 +131,12 @@ export function DiscoveryWorkspace({
   const [allStatusFilter, setAllStatusFilter] = useState<'ALL' | 'ELIGIBLE' | 'INELIGIBLE'>('ALL');
   const [rejectedSubFilter, setRejectedSubFilter] = useState<'ALL' | 'SOFT' | 'HARD' | 'EXPIRED'>('ALL');
 
-  // Action Dialog Modals
+  // Action Dialog Modals & Error Feedback
+  const [actionError, setActionError] = useState<string | null>(null);
   const [dismissTargetOpp, setDismissTargetOpp] = useState<PolymorphicOpportunity | null>(null);
   const [dismissReasonCategory, setDismissReasonCategory] = useState<ActionReasonCategory>('SALARY');
   const [dismissReasonNotes, setDismissReasonNotes] = useState('');
+  const [dismissError, setDismissError] = useState<string | null>(null);
   const [isSubmittingDismiss, setIsSubmittingDismiss] = useState(false);
 
   const [overrideTargetOpp, setOverrideTargetOpp] = useState<PolymorphicOpportunity | null>(null);
@@ -175,6 +174,17 @@ export function DiscoveryWorkspace({
   const activeEventSourceRef = useRef<EventSource | null>(null);
   const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
 
+  const clearStreamAndPolling = useCallback(() => {
+    if (activeEventSourceRef.current) {
+      activeEventSourceRef.current.close();
+      activeEventSourceRef.current = null;
+    }
+    if (pollingIntervalRef.current) {
+      clearInterval(pollingIntervalRef.current);
+      pollingIntervalRef.current = null;
+    }
+  }, []);
+
   // Load connector health on mount and when operating mode changes
   useEffect(() => {
     let isMounted = true;
@@ -194,6 +204,7 @@ export function DiscoveryWorkspace({
 
   // Helper to fetch final results and set response
   const finalizeRun = useCallback(async (runId: string) => {
+    clearStreamAndPolling();
     try {
       const finalRun = await getDiscoveryRun(runId);
       setActiveRun(finalRun);
@@ -212,29 +223,46 @@ export function DiscoveryWorkspace({
       setLiveCanonicalCount(finalRun.canonical_count);
       setLiveDuplicateCount(finalRun.duplicate_count);
       setLiveEligibleCount(finalRun.eligible_count);
-      setCurrentStage('COMPLETED');
+      if (finalRun.status === 'FAILED') {
+        setCurrentStage('FAILED');
+        setExecutionError(finalRun.error_message || 'Discovery run failed.');
+      } else {
+        setCurrentStage('COMPLETED');
+      }
     } catch (err) {
       console.warn('Failed to retrieve finalized run:', err);
+      setExecutionError(err instanceof Error ? err.message : 'Failed to retrieve discovery run results.');
     } finally {
       setIsExecuting(false);
     }
-  }, []);
+  }, [clearStreamAndPolling]);
 
   // Attach SSE stream and fallback polling
   const attachStream = useCallback((runId: string) => {
-    // Clean up any existing connection
-    if (activeEventSourceRef.current) {
-      activeEventSourceRef.current.close();
-      activeEventSourceRef.current = null;
-    }
-    if (pollingIntervalRef.current) {
-      clearInterval(pollingIntervalRef.current);
-      pollingIntervalRef.current = null;
-    }
+    clearStreamAndPolling();
 
     const streamUrl = getDiscoveryRunStreamUrl(runId);
     const eventSource = new EventSource(streamUrl);
     activeEventSourceRef.current = eventSource;
+
+    eventSource.addEventListener('initial_state', (e: MessageEvent) => {
+      try {
+        const snap = JSON.parse(e.data);
+        if (Array.isArray(snap.events) && snap.events.length > 0) {
+          setLiveEvents(snap.events);
+        }
+        if (typeof snap.total_discovered_raw === 'number') setLiveRawCount(snap.total_discovered_raw);
+        if (typeof snap.canonical_count === 'number') setLiveCanonicalCount(snap.canonical_count);
+        if (typeof snap.duplicate_count === 'number') setLiveDuplicateCount(snap.duplicate_count);
+        if (typeof snap.eligible_count === 'number') setLiveEligibleCount(snap.eligible_count);
+
+        if (snap.status === 'COMPLETED' || snap.status === 'FAILED' || snap.status === 'CANCELLED') {
+          finalizeRun(runId);
+        }
+      } catch (err) {
+        console.warn('Error parsing initial_state:', err);
+      }
+    });
 
     eventSource.addEventListener('workflow_event', (e: MessageEvent) => {
       try {
@@ -261,12 +289,10 @@ export function DiscoveryWorkspace({
         });
 
         if (payload.status === 'COMPLETED') {
-          eventSource.close();
-          activeEventSourceRef.current = null;
           finalizeRun(runId);
-        } else if (payload.status === 'FAILED') {
-          eventSource.close();
-          activeEventSourceRef.current = null;
+        } else if (payload.status === 'FAILED' || payload.status === 'CANCELLED') {
+          clearStreamAndPolling();
+          setCurrentStage('FAILED');
           setIsExecuting(false);
           setExecutionError(payload.summary || 'Discovery run failed.');
         }
@@ -276,15 +302,15 @@ export function DiscoveryWorkspace({
     });
 
     eventSource.addEventListener('run_completed', () => {
-      eventSource.close();
-      activeEventSourceRef.current = null;
       finalizeRun(runId);
     });
 
     eventSource.onerror = () => {
-      // Don't crash on SSE reconnect; polling will maintain state
-      eventSource.close();
-      activeEventSourceRef.current = null;
+      // Allow transient SSE reconnects; only close if browser permanently closed the stream.
+      // Polling fallback below keeps state updated in either case.
+      if (eventSource.readyState === EventSource.CLOSED && activeEventSourceRef.current === eventSource) {
+        activeEventSourceRef.current = null;
+      }
     };
 
     // Polling fallback interval every 2.5 seconds
@@ -301,16 +327,18 @@ export function DiscoveryWorkspace({
         }
 
         if (current.status === 'COMPLETED') {
-          if (pollingIntervalRef.current) clearInterval(pollingIntervalRef.current);
-          if (activeEventSourceRef.current) activeEventSourceRef.current.close();
+          clearStreamAndPolling();
           if (current.response) {
             setDiscoveryResponse(current.response);
+            if (current.response.connector_health?.length) {
+              setConnectors(current.response.connector_health);
+            }
           }
           setCurrentStage('COMPLETED');
           setIsExecuting(false);
-        } else if (current.status === 'FAILED') {
-          if (pollingIntervalRef.current) clearInterval(pollingIntervalRef.current);
-          if (activeEventSourceRef.current) activeEventSourceRef.current.close();
+        } else if (current.status === 'FAILED' || current.status === 'CANCELLED') {
+          clearStreamAndPolling();
+          setCurrentStage('FAILED');
           setIsExecuting(false);
           setExecutionError(current.error_message || 'Discovery run failed.');
         }
@@ -318,19 +346,14 @@ export function DiscoveryWorkspace({
         console.warn('Discovery run polling error:', pollErr);
       }
     }, 2500);
-  }, [finalizeRun]);
+  }, [clearStreamAndPolling, finalizeRun]);
 
   // Clean up stream listeners on unmount
   useEffect(() => {
     return () => {
-      if (activeEventSourceRef.current) {
-        activeEventSourceRef.current.close();
-      }
-      if (pollingIntervalRef.current) {
-        clearInterval(pollingIntervalRef.current);
-      }
+      clearStreamAndPolling();
     };
-  }, []);
+  }, [clearStreamAndPolling]);
 
   // 1. Session Persistence Recovery: On candidate change or mount, check for latest run
   useEffect(() => {
@@ -348,6 +371,10 @@ export function DiscoveryWorkspace({
           setLiveDuplicateCount(latest.duplicate_count || 0);
           setLiveEligibleCount(latest.eligible_count || 0);
 
+          if (latest.connector_health?.length) {
+            setConnectors(latest.connector_health);
+          }
+
           if (latest.status === 'COMPLETED' && latest.response) {
             setDiscoveryResponse(latest.response);
             if (latest.response.connector_health?.length) {
@@ -355,13 +382,13 @@ export function DiscoveryWorkspace({
             }
             setCurrentStage('COMPLETED');
             setIsExecuting(false);
-          } else if (latest.connector_health?.length) {
-            setConnectors(latest.connector_health);
-          } else if (
-            latest.status !== 'COMPLETED' &&
-            latest.status !== 'FAILED' &&
-            latest.status !== 'CANCELLED'
-          ) {
+          } else if (latest.status === 'FAILED' || latest.status === 'CANCELLED') {
+            setCurrentStage('FAILED');
+            setIsExecuting(false);
+            if (latest.error_message) {
+              setExecutionError(latest.error_message);
+            }
+          } else {
             // Reconnect to active running execution seamlessly!
             setIsExecuting(true);
             attachStream(latest.run_id);
@@ -379,13 +406,16 @@ export function DiscoveryWorkspace({
     loadLatestRun();
     return () => {
       isMounted = false;
+      clearStreamAndPolling();
     };
-  }, [candidateProfile.user_id, attachStream]);
+  }, [candidateProfile.user_id, attachStream, clearStreamAndPolling]);
 
   // Launch LangGraph Adaptive Discovery Workflow
   async function handleLaunchDiscovery() {
+    clearStreamAndPolling();
     setIsExecuting(true);
     setExecutionError(null);
+    setActionError(null);
     setDiscoveryResponse(null);
     setLiveEvents([]);
     setLiveRawCount(0);
@@ -487,20 +517,22 @@ export function DiscoveryWorkspace({
   async function handleToggleSave(opp: PolymorphicOpportunity) {
     const currentAction = getOppAction(opp.opportunity_id);
     const newAction: ActionType = currentAction === 'SAVED' ? 'DISMISSED' : 'SAVED';
+    setActionError(null);
     try {
       await recordOpportunityAction(opp.opportunity_id, {
         user_id: candidateProfile.user_id,
         action_type: newAction,
-        reason_category: newAction === 'SAVED' ? 'GENERAL' : 'GENERAL',
+        reason_category: 'GENERAL',
         user_notes: newAction === 'SAVED' ? 'Saved from discovery workstation' : 'Unsaved from discovery workstation',
       });
       await loadActions();
     } catch (err) {
-      console.error('Failed to toggle save on opportunity:', err);
+      setActionError(err instanceof Error ? err.message : 'Failed to update saved opportunity.');
     }
   }
 
   async function handleApply(opp: PolymorphicOpportunity) {
+    setActionError(null);
     try {
       await recordOpportunityAction(opp.opportunity_id, {
         user_id: candidateProfile.user_id,
@@ -510,7 +542,7 @@ export function DiscoveryWorkspace({
       });
       await loadActions();
     } catch (err) {
-      console.error('Failed to record applied action:', err);
+      setActionError(err instanceof Error ? err.message : 'Failed to record applied status.');
     }
     if (opp.source_url) {
       window.open(opp.source_url, '_blank', 'noopener,noreferrer');
@@ -520,6 +552,7 @@ export function DiscoveryWorkspace({
   async function handleConfirmDismiss() {
     if (!dismissTargetOpp) return;
     setIsSubmittingDismiss(true);
+    setDismissError(null);
     try {
       await recordOpportunityAction(dismissTargetOpp.opportunity_id, {
         user_id: candidateProfile.user_id,
@@ -531,7 +564,7 @@ export function DiscoveryWorkspace({
       setDismissTargetOpp(null);
       setDismissReasonNotes('');
     } catch (err) {
-      console.error('Failed to record dismiss action:', err);
+      setDismissError(err instanceof Error ? err.message : 'Failed to record dismissal.');
     } finally {
       setIsSubmittingDismiss(false);
     }
@@ -778,12 +811,40 @@ export function DiscoveryWorkspace({
 
       {/* Execution Error Banner */}
       {executionError && (
-        <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 text-xs flex items-start gap-3 text-rose-800 dark:text-rose-200">
-          <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600 mt-0.5" />
-          <div className="space-y-1">
-            <span className="font-bold">Discovery Workflow Failed</span>
-            <p className="font-mono text-[11px]">{executionError}</p>
+        <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 text-xs flex items-start justify-between gap-3 text-rose-800 dark:text-rose-200">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600 mt-0.5" />
+            <div className="space-y-1">
+              <span className="font-bold">Discovery Workflow Failed</span>
+              <p className="font-mono text-[11px]">{executionError}</p>
+            </div>
           </div>
+          <button
+            type="button"
+            onClick={() => setExecutionError(null)}
+            className="p-1 rounded hover:bg-rose-100 dark:hover:bg-rose-900/40"
+            aria-label="Dismiss workflow error"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Action Error Banner */}
+      {actionError && (
+        <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 text-xs flex items-center justify-between gap-3 text-rose-800 dark:text-rose-200">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+            <span>{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="p-1 rounded hover:bg-rose-100 dark:hover:bg-rose-900/40"
+            aria-label="Dismiss action error"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
@@ -2034,12 +2095,21 @@ export function DiscoveryWorkspace({
                 </p>
               </div>
               <button
-                onClick={() => setDismissTargetOpp(null)}
+                onClick={() => {
+                  setDismissTargetOpp(null);
+                  setDismissError(null);
+                }}
                 className="p-1 rounded-md text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {dismissError && (
+              <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 text-rose-700 dark:text-rose-300 text-xs">
+                {dismissError}
+              </div>
+            )}
 
             <div className="space-y-3 text-xs overflow-y-auto flex-1 pr-1">
               <div>

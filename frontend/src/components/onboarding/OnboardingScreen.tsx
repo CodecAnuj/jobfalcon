@@ -80,9 +80,9 @@ export function OnboardingScreen({
   // Career Preferences
   const [targetRoleTitle, setTargetRoleTitle] = useState('Software Engineer');
   const [adjacentRoleTitle, setAdjacentRoleTitle] = useState('Backend Engineer');
-  const [authorizedCountries] = useState<string[]>(['US']);
+  const [authorizedCountries, setAuthorizedCountries] = useState<string[]>(['US']);
   const [visaRequired, setVisaRequired] = useState(false);
-  const [allowedCategories] = useState<string[]>(['FULL_TIME_JOB']);
+  const [allowedCategories, setAllowedCategories] = useState<string[]>(['FULL_TIME_JOB']);
   const [allowedWorkModes, setAllowedWorkModes] = useState<string[]>(['REMOTE', 'HYBRID']);
   const [preferredLocationsStr, setPreferredLocationsStr] = useState('Remote, San Francisco, CA');
 
@@ -226,6 +226,12 @@ export function OnboardingScreen({
         if (c.requires_visa_sponsorship !== undefined) {
           setVisaRequired(c.requires_visa_sponsorship);
         }
+        if (c.authorized_country_codes && c.authorized_country_codes.length > 0) {
+          setAuthorizedCountries(c.authorized_country_codes);
+        }
+        if (c.allowed_opportunity_categories && c.allowed_opportunity_categories.length > 0) {
+          setAllowedCategories(c.allowed_opportunity_categories);
+        }
       }
 
       // 4. Candidate name & role direction
@@ -314,10 +320,14 @@ Python, FastAPI, PostgreSQL, Docker, Go, Redis, TypeScript, Next.js, Git`;
       allowed_opportunity_categories: allowedCategories,
       allowed_work_modes: allowedWorkModes,
       preferred_locations: locations.length > 0 ? locations : ['Remote'],
+      location: locations[0] || undefined,
       target_role_title: targetRoleTitle.trim() || 'Software Engineer',
       target_occupation_code: '15-1252.00',
       adjacent_role_title: adjacentRoleTitle.trim() || undefined,
       adjacent_occupation_code: adjacentRoleTitle.trim() ? '15-1251.00' : undefined,
+      work_experiences: extractedExperiences,
+      education: extractedEducation,
+      projects: extractedProjects,
       initial_skills: skills.map((s) => ({
         skill_name: s.name,
         proficiency_score: s.proficiency,
@@ -787,32 +797,6 @@ Python, FastAPI, PostgreSQL, Docker, Go, Redis, TypeScript, Next.js, Git`;
                     </button>
                   </div>
                 </div>
-
-                {/* Active Student Status & Expected Graduation */}
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-zinc-200 dark:border-zinc-700">
-                  <label className="flex items-center gap-2 cursor-pointer text-xs">
-                    <input
-                      type="checkbox"
-                      checked={isEnrolledStudent}
-                      onChange={(e) => setIsEnrolledStudent(e.target.checked)}
-                      className="w-4 h-4 text-teal-600 rounded-sm cursor-pointer"
-                    />
-                    <span className="font-semibold text-zinc-700 dark:text-zinc-300">
-                      Currently enrolled student
-                    </span>
-                  </label>
-                  {isEnrolledStudent && (
-                    <div className="flex items-center gap-2 text-xs">
-                      <span className="text-zinc-500 text-[11px]">Expected Graduation:</span>
-                      <input
-                        type="date"
-                        value={expectedGraduationDate}
-                        onChange={(e) => setExpectedGraduationDate(e.target.value)}
-                        className="bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded px-2.5 py-1 text-xs text-zinc-900 dark:text-zinc-100"
-                      />
-                    </div>
-                  )}
-                </div>
               </div>
 
               {/* 3. Extracted Experience, Projects, & Education Preview */}
@@ -983,6 +967,83 @@ Python, FastAPI, PostgreSQL, Docker, Go, Redis, TypeScript, Next.js, Git`;
                 </div>
               </div>
 
+              {/* Target Locations & Country Authorization */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                    Work Authorization Country
+                  </label>
+                  <select
+                    value={authorizedCountries[0] || 'US'}
+                    onChange={(e) => setAuthorizedCountries([e.target.value])}
+                    className="w-full text-xs bg-zinc-50 dark:bg-zinc-800/80 border border-zinc-200 dark:border-zinc-700 rounded-xl px-3.5 py-2.5 text-zinc-900 dark:text-zinc-100"
+                  >
+                    <option value="IN">India (IN)</option>
+                    <option value="US">United States (US)</option>
+                    <option value="GB">United Kingdom (GB)</option>
+                    <option value="CA">Canada (CA)</option>
+                    <option value="DE">Germany (DE)</option>
+                    <option value="SG">Singapore (SG)</option>
+                    <option value="AU">Australia (AU)</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                    Profile ID (Unique Slug)
+                  </label>
+                  <input
+                    type="text"
+                    value={userId}
+                    onChange={(e) =>
+                      setUserId(
+                        e.target.value.toLowerCase().replace(/[^a-z0-9_-]+/g, '-')
+                      )
+                    }
+                    placeholder="e.g. aarav-sharma"
+                    className="w-full text-xs font-mono bg-zinc-50 dark:bg-zinc-800/80 border border-zinc-200 dark:border-zinc-700 rounded-xl px-3.5 py-2.5 text-zinc-900 dark:text-zinc-100"
+                  />
+                </div>
+              </div>
+
+              {/* Opportunity Categories */}
+              <div className="space-y-2">
+                <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                  Opportunity Types
+                </label>
+                <div className="grid grid-cols-2 gap-3">
+                  {[
+                    { id: 'FULL_TIME_JOB', label: 'Full-Time Jobs' },
+                    { id: 'INTERNSHIP', label: 'Internships' },
+                  ].map((cat) => {
+                    const active = allowedCategories.includes(cat.id);
+                    return (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onClick={() => {
+                          if (active) {
+                            if (allowedCategories.length > 1) {
+                              setAllowedCategories(allowedCategories.filter((c) => c !== cat.id));
+                            }
+                          } else {
+                            setAllowedCategories([...allowedCategories, cat.id]);
+                          }
+                        }}
+                        className={`p-3 rounded-xl border text-xs font-semibold transition-colors flex items-center justify-center gap-2 ${
+                          active
+                            ? 'bg-teal-50 dark:bg-teal-950/60 border-teal-500 text-teal-800 dark:text-teal-200'
+                            : 'bg-zinc-50 dark:bg-zinc-800/40 border-zinc-200 dark:border-zinc-700 text-zinc-500'
+                        }`}
+                      >
+                        {active && <Check className="w-3.5 h-3.5 text-teal-600" />}
+                        <span>{cat.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Target Locations */}
               <div className="space-y-1">
                 <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
@@ -992,7 +1053,7 @@ Python, FastAPI, PostgreSQL, Docker, Go, Redis, TypeScript, Next.js, Git`;
                   type="text"
                   value={preferredLocationsStr}
                   onChange={(e) => setPreferredLocationsStr(e.target.value)}
-                  placeholder="e.g. Remote, San Francisco, CA, New York, NY"
+                  placeholder="e.g. Bengaluru, India, Hyderabad, India, Remote"
                   className="w-full text-xs bg-zinc-50 dark:bg-zinc-800/80 border border-zinc-200 dark:border-zinc-700 rounded-xl px-3.5 py-2.5 text-zinc-900 dark:text-zinc-100"
                 />
               </div>
