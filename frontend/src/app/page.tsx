@@ -249,6 +249,7 @@ export default function Home() {
           <ErrorBoundary workspaceName="Onboarding" onReset={() => setShowOnboarding(true)}>
             <OnboardingScreen
               onProfileCreated={handleProfileCreated}
+              onExploreIndianDemo={() => loadProfile('aarav-sharma-fresher')}
               onExploreDemo={
                 demoSummaries.length > 0 || Object.keys(CANDIDATES).length > 0
                   ? () => {

@@ -48,6 +48,7 @@ import {
   getDiscoveryConnectors,
   getDiscoveryRun,
   getDiscoveryRunStreamUrl,
+  getLatestCandidateRanking,
   getLatestDiscoveryRunForCandidate,
   recordOpportunityAction,
   startDiscoveryRun,
@@ -126,10 +127,14 @@ export function DiscoveryWorkspace({
   // Candidate Actions state
   const [actionsSummary, setActionsSummary] = useState<CandidateActionsSummary | null>(null);
 
-  // Filters for All Discovered & Rejected views
+  // Filters across Recommended, All Discovered & Rejected views
   const [allSearchQuery, setAllSearchQuery] = useState('');
+  const [locationFilter, setLocationFilter] = useState<string>('ALL');
+  const [workModeFilter, setWorkModeFilter] = useState<'ALL' | 'REMOTE' | 'HYBRID' | 'ON_SITE'>('ALL');
+  const [categoryFilter, setCategoryFilter] = useState<'ALL' | 'FULL_TIME_JOB' | 'INTERNSHIP'>('ALL');
   const [allStatusFilter, setAllStatusFilter] = useState<'ALL' | 'ELIGIBLE' | 'INELIGIBLE'>('ALL');
   const [rejectedSubFilter, setRejectedSubFilter] = useState<'ALL' | 'SOFT' | 'HARD' | 'EXPIRED'>('ALL');
+  const [isPreSeeded, setIsPreSeeded] = useState<boolean>(false);
 
   // Action Dialog Modals & Error Feedback
   const [actionError, setActionError] = useState<string | null>(null);
@@ -364,6 +369,7 @@ export function DiscoveryWorkspace({
         if (!isMounted) return;
 
         if (latest) {
+          setIsPreSeeded(false);
           setActiveRun(latest);
           setLiveEvents(latest.timeline_events || []);
           setLiveRawCount(latest.total_discovered_raw || 0);
@@ -395,8 +401,74 @@ export function DiscoveryWorkspace({
           }
         } else {
           setActiveRun(null);
-          setDiscoveryResponse(null);
           setLiveEvents([]);
+          // Load pre-computed demo/seeded ranking evaluation if available so demo profiles show matches immediately
+          try {
+            const ranking = await getLatestCandidateRanking(candidateProfile.user_id);
+            if (!isMounted) return;
+            if (ranking && ranking.ranked_recommendations.length > 0) {
+              const canonOpps = ranking.ranked_recommendations.map((r) => r.opportunity);
+              const eligResults: EligibilityResult[] = ranking.ranked_recommendations.map((r) => ({
+                opportunity_id: r.opportunity.opportunity_id,
+                user_id: candidateProfile.user_id,
+                status: r.eligibility_status,
+                is_eligible: r.is_eligible,
+                disqualification_reasons: [],
+                uncertainty_caveats: r.eligibility_caveats || [],
+                constraint_checks: {},
+                evaluated_at: ranking.evaluation_timestamp,
+              }));
+              setDiscoveryResponse({
+                workflow_id: ranking.evaluation_id,
+                candidate_id: candidateProfile.user_id,
+                termination_reason: 'COVERAGE_SATISFIED',
+                iterations_completed: 1,
+                total_tool_calls: 0,
+                search_strategy: {
+                  strategy_summary: 'Pre-computed baseline evaluation from local repository.',
+                  target_role_priorities: [],
+                  target_coverage_goal: ranking.total_eligible_ranked,
+                  selected_connector_ids: [],
+                  initial_queries: [],
+                },
+                coverage_assessment: {
+                  is_coverage_sufficient: true,
+                  total_eligible_canonical: ranking.total_eligible_ranked,
+                  target_role_coverage: {},
+                  identified_gaps: [],
+                  recommended_action: 'STOP',
+                },
+                adaptation_history: [],
+                total_discovered_raw: ranking.total_candidates_evaluated,
+                canonical_count: canonOpps.length,
+                duplicate_count: 0,
+                eligible_count: ranking.total_eligible_ranked,
+                uncertain_count: 0,
+                ineligible_count: ranking.total_ineligible_excluded,
+                canonical_opportunities: canonOpps,
+                eligible_opportunities: canonOpps,
+                duplicate_clusters: {},
+                duplicate_records: [],
+                eligibility_results: eligResults,
+                connector_health: [],
+                recommendations: ranking,
+                timeline_events: [],
+                execution_metadata: ranking.execution_metadata || {},
+              });
+              setLiveRawCount(ranking.total_candidates_evaluated);
+              setLiveCanonicalCount(canonOpps.length);
+              setLiveEligibleCount(ranking.total_eligible_ranked);
+              setIsPreSeeded(true);
+            } else {
+              setDiscoveryResponse(null);
+              setIsPreSeeded(false);
+            }
+          } catch {
+            if (isMounted) {
+              setDiscoveryResponse(null);
+              setIsPreSeeded(false);
+            }
+          }
         }
       } catch (err) {
         console.warn('Could not load latest run for candidate:', err);
@@ -413,6 +485,7 @@ export function DiscoveryWorkspace({
   // Launch LangGraph Adaptive Discovery Workflow
   async function handleLaunchDiscovery() {
     clearStreamAndPolling();
+    setIsPreSeeded(false);
     setIsExecuting(true);
     setExecutionError(null);
     setActionError(null);
@@ -457,8 +530,68 @@ export function DiscoveryWorkspace({
     }
   }
 
-  const recommendations = discoveryResponse?.recommendations?.ranked_recommendations || [];
-  const canonicalOpportunities = discoveryResponse?.canonical_opportunities || [];
+  const recommendations = useMemo(
+    () => discoveryResponse?.recommendations?.ranked_recommendations || [],
+    [discoveryResponse]
+  );
+  const canonicalOpportunities = useMemo(
+    () => discoveryResponse?.canonical_opportunities || [],
+    [discoveryResponse]
+  );
+
+  const hasActiveFilters =
+    allSearchQuery.trim() !== '' ||
+    locationFilter !== 'ALL' ||
+    workModeFilter !== 'ALL' ||
+    categoryFilter !== 'ALL' ||
+    allStatusFilter !== 'ALL';
+
+  const resetAllFilters = useCallback(() => {
+    setAllSearchQuery('');
+    setLocationFilter('ALL');
+    setWorkModeFilter('ALL');
+    setCategoryFilter('ALL');
+    setAllStatusFilter('ALL');
+    setRejectedSubFilter('ALL');
+  }, []);
+
+  const matchesOpportunityFilters = useCallback(
+    (opp: PolymorphicOpportunity): boolean => {
+      if (allSearchQuery.trim()) {
+        const q = allSearchQuery.trim().toLowerCase();
+        const skillsText = (opp.skill_requirements || []).map((s) => s.skill_name).join(' ');
+        const haystack = `${opp.title} ${opp.company_name} ${opp.sanitized_summary} ${formatOpportunityLocation(opp)} ${skillsText}`.toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+
+      if (locationFilter !== 'ALL') {
+        const locQuery = locationFilter.trim().toLowerCase();
+        const countries = (opp.eligibility_rules?.eligible_country_codes || []).map((c) => c.toLowerCase());
+        const locText = `${formatOpportunityLocation(opp)} ${(opp.eligibility_rules?.location_city_country || []).join(' ')}`.toLowerCase();
+        const countryMatch =
+          countries.includes(locQuery) ||
+          (locQuery === 'in' && (locText.includes('india') || locText.includes('bengaluru') || locText.includes('hyderabad') || locText.includes('pune'))) ||
+          (locQuery === 'us' && (locText.includes('united states') || locText.includes('usa') || locText.includes('ca') || locText.includes('ny')));
+        if (!countryMatch && !locText.includes(locQuery)) return false;
+      }
+
+      if (workModeFilter !== 'ALL') {
+        if (opp.eligibility_rules?.work_mode !== workModeFilter) return false;
+      }
+
+      if (categoryFilter !== 'ALL') {
+        if (opp.eligibility_rules?.opportunity_category !== categoryFilter) return false;
+      }
+
+      return true;
+    },
+    [allSearchQuery, locationFilter, workModeFilter, categoryFilter]
+  );
+
+  const filteredRecommendations = useMemo(
+    () => recommendations.filter((rec) => matchesOpportunityFilters(rec.opportunity)),
+    [recommendations, matchesOpportunityFilters]
+  );
   const adaptations = activeRun?.adaptation_history || discoveryResponse?.adaptation_history || [];
   const currentIteration = Math.max(
     1,
@@ -654,11 +787,15 @@ export function DiscoveryWorkspace({
               <h2 className="text-lg sm:text-xl font-bold tracking-tight text-zinc-900 dark:text-zinc-100">
                 Personalized Opportunity Discovery
               </h2>
-              {activeRun && (
+              {activeRun ? (
                 <Badge variant={isExecuting ? 'teal' : 'verified'} size="sm" mono>
                   {isExecuting ? 'FINDING MATCHES' : 'MATCHES SAVED'}
                 </Badge>
-              )}
+              ) : isPreSeeded ? (
+                <Badge variant="outline" size="sm" mono>
+                  PRE-SEEDED MATCHES
+                </Badge>
+              ) : null}
             </div>
             <p className="text-xs text-zinc-600 dark:text-zinc-400 max-w-2xl leading-relaxed">
               Finds, verifies, and ranks authentic career opportunities tailored specifically to your background and target trajectory ({candidateProfile.target_career_paths[0]?.title || 'Target Role'}).
@@ -712,7 +849,7 @@ export function DiscoveryWorkspace({
               </button>
             </div>
             <p className="text-[11px] text-zinc-500 font-mono">
-              O*NET: {candidateProfile.target_career_paths[0]?.occupation_code || '15-1252.00'} • {candidateProfile.assessed_skills.length} skills on file
+              Auth: {(candidateProfile.eligibility_constraints?.authorized_country_codes || ['US']).join(', ')} • {candidateProfile.assessed_skills.length} skills on file
             </p>
           </div>
 
@@ -1188,14 +1325,95 @@ export function DiscoveryWorkspace({
           )}
         </div>
 
+        {/* Unified Multi-Criteria Job Filter Bar */}
+        {(recommendations.length > 0 || canonicalOpportunities.length > 0) && (
+          <div className="p-3.5 sm:p-4 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 shadow-xs space-y-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 items-center">
+              {/* Search Query */}
+              <div className="relative lg:col-span-5">
+                <Search className="w-3.5 h-3.5 absolute left-3 top-2.5 text-zinc-400" />
+                <input
+                  type="text"
+                  placeholder="Search role, company, skill, or city..."
+                  value={allSearchQuery}
+                  onChange={(e) => setAllSearchQuery(e.target.value)}
+                  className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 text-xs text-zinc-900 dark:text-zinc-100 focus:ring-2 focus:ring-teal-500 focus:outline-hidden"
+                />
+              </div>
+
+              {/* Location / Country Filter */}
+              <div className="lg:col-span-3">
+                <select
+                  aria-label="Filter by location or country"
+                  value={locationFilter}
+                  onChange={(e) => setLocationFilter(e.target.value)}
+                  className="w-full px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 text-xs text-zinc-900 dark:text-zinc-100 focus:ring-2 focus:ring-teal-500 focus:outline-hidden"
+                >
+                  <option value="ALL">All Locations / Countries</option>
+                  <option value="IN">India (IN)</option>
+                  <option value="Bengaluru">Bengaluru</option>
+                  <option value="Hyderabad">Hyderabad</option>
+                  <option value="Pune">Pune</option>
+                  <option value="US">United States (US)</option>
+                  <option value="Remote">Remote</option>
+                </select>
+              </div>
+
+              {/* Work Mode Filter */}
+              <div className="lg:col-span-2">
+                <select
+                  aria-label="Filter by work mode"
+                  value={workModeFilter}
+                  onChange={(e) => setWorkModeFilter(e.target.value as 'ALL' | 'REMOTE' | 'HYBRID' | 'ON_SITE')}
+                  className="w-full px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 text-xs text-zinc-900 dark:text-zinc-100 focus:ring-2 focus:ring-teal-500 focus:outline-hidden"
+                >
+                  <option value="ALL">All Work Modes</option>
+                  <option value="REMOTE">Remote</option>
+                  <option value="HYBRID">Hybrid</option>
+                  <option value="ON_SITE">On-site</option>
+                </select>
+              </div>
+
+              {/* Opportunity Type Filter */}
+              <div className="lg:col-span-2">
+                <select
+                  aria-label="Filter by opportunity type"
+                  value={categoryFilter}
+                  onChange={(e) => setCategoryFilter(e.target.value as 'ALL' | 'FULL_TIME_JOB' | 'INTERNSHIP')}
+                  className="w-full px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 text-xs text-zinc-900 dark:text-zinc-100 focus:ring-2 focus:ring-teal-500 focus:outline-hidden"
+                >
+                  <option value="ALL">All Types</option>
+                  <option value="FULL_TIME_JOB">Full-time Job</option>
+                  <option value="INTERNSHIP">Internship</option>
+                </select>
+              </div>
+            </div>
+
+            {hasActiveFilters && (
+              <div className="flex items-center justify-between pt-2 border-t border-zinc-100 dark:border-zinc-800 text-[11px]">
+                <span className="text-zinc-500 font-mono">
+                  Filters active • Showing {activeView === 'recommended' ? filteredRecommendations.length : canonicalOpportunities.filter(matchesOpportunityFilters).length} matching items
+                </span>
+                <button
+                  type="button"
+                  onClick={resetAllFilters}
+                  className="text-teal-600 dark:text-teal-400 hover:underline font-semibold cursor-pointer"
+                >
+                  Reset Filters
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* ================================================================= */}
         {/* VIEW A: RECOMMENDED OPPORTUNITIES                                */}
         {/* ================================================================= */}
         {activeView === 'recommended' && (
           <div className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between flex-wrap gap-2">
               <span className="text-xs text-zinc-500 font-mono">
-                Showing {recommendations.length} recommendations ranked by deterministic 6D fit.
+                Showing {filteredRecommendations.length} of {recommendations.length} recommendations ranked by deterministic 6D fit.
               </span>
               <button
                 onClick={() => onNavigateTab('career')}
@@ -1218,13 +1436,43 @@ export function DiscoveryWorkspace({
                   <p className="text-xs text-zinc-500 max-w-md mx-auto">
                     {discoveryResponse
                       ? `Searched authentic sources for ${candidateName}, but zero listings satisfied hard deterministic eligibility constraints. Check the Rejected tab to inspect failed rules or override soft criteria.`
-                      : 'Click "Launch Discovery Workflow" above to query live opportunity sources and compute verifiable candidate-job fit scores.'}
+                      : 'Click "Discover opportunities for me" to query live opportunity sources and compute verifiable candidate-job fit scores.'}
                   </p>
                 </div>
+                {!discoveryResponse && (
+                  <button
+                    type="button"
+                    onClick={handleLaunchDiscovery}
+                    disabled={isExecuting}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold transition-colors cursor-pointer shadow-xs"
+                  >
+                    <Compass className="w-3.5 h-3.5" />
+                    <span>Discover opportunities for me</span>
+                  </button>
+                )}
+              </div>
+            ) : filteredRecommendations.length === 0 ? (
+              <div className="p-10 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-center space-y-3 shadow-xs">
+                <div className="mx-auto w-10 h-10 rounded-full bg-zinc-100 dark:bg-zinc-800 flex items-center justify-center text-zinc-400">
+                  <Search className="w-5 h-5" />
+                </div>
+                <h4 className="text-sm font-semibold text-zinc-800 dark:text-zinc-200">
+                  No Matches For Active Filters
+                </h4>
+                <p className="text-xs text-zinc-500 max-w-md mx-auto">
+                  None of your {recommendations.length} ranked opportunities match the current search, location, work mode, or type filter.
+                </p>
+                <button
+                  type="button"
+                  onClick={resetAllFilters}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold cursor-pointer"
+                >
+                  Clear All Filters
+                </button>
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-4">
-                {recommendations.map((rec) => {
+                {filteredRecommendations.map((rec) => {
                   const opp = rec.opportunity;
                   const fitPercent = rec.overall_fit_score * 100;
                   const userAction = getOppAction(opp.opportunity_id);
@@ -1467,21 +1715,10 @@ export function DiscoveryWorkspace({
         {/* ================================================================= */}
         {activeView === 'all' && (
           <div className="space-y-4">
-            {/* Filter Bar */}
-            <div className="p-4 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-              <div className="relative flex-1 max-w-md">
-                <Search className="w-3.5 h-3.5 absolute left-3 top-2.5 text-zinc-400" />
-                <input
-                  type="text"
-                  placeholder="Filter by title, company, or location..."
-                  value={allSearchQuery}
-                  onChange={(e) => setAllSearchQuery(e.target.value)}
-                  className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 text-xs focus:ring-1 focus:ring-teal-500 focus:outline-none"
-                />
-              </div>
-
+            {/* Eligibility Status Quick-Filter */}
+            <div className="flex items-center justify-between flex-wrap gap-2 text-xs">
               <div className="flex items-center gap-2">
-                <span className="text-zinc-400 font-mono">Status:</span>
+                <span className="text-zinc-400 font-mono">Eligibility Status:</span>
                 {(['ALL', 'ELIGIBLE', 'INELIGIBLE'] as const).map((st) => (
                   <button
                     key={st}
@@ -1499,21 +1736,33 @@ export function DiscoveryWorkspace({
             </div>
 
             {canonicalOpportunities.length === 0 ? (
-              <div className="p-12 text-center rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-xs text-zinc-500">
-                No opportunities discovered in this session yet. Launch discovery above to search authentic sources.
+              <div className="p-12 text-center rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-xs text-zinc-500 space-y-3">
+                <p>No opportunities discovered in this session yet. Launch discovery above to search authentic sources.</p>
+              </div>
+            ) : canonicalOpportunities.filter((opp) => {
+                if (!matchesOpportunityFilters(opp)) return false;
+                if (allStatusFilter !== 'ALL') {
+                  const el = eligibilityMap.get(opp.opportunity_id);
+                  if (allStatusFilter === 'ELIGIBLE' && el?.status !== 'ELIGIBLE') return false;
+                  if (allStatusFilter === 'INELIGIBLE' && el?.status === 'ELIGIBLE') return false;
+                }
+                return true;
+              }).length === 0 ? (
+              <div className="p-10 text-center rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-xs text-zinc-500 space-y-3">
+                <p>No discovered leads match your current filter selection.</p>
+                <button
+                  type="button"
+                  onClick={resetAllFilters}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold cursor-pointer"
+                >
+                  Reset Filters
+                </button>
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-3">
                 {canonicalOpportunities
                   .filter((opp) => {
-                    if (allSearchQuery.trim()) {
-                      const q = allSearchQuery.toLowerCase();
-                      const match =
-                        opp.title.toLowerCase().includes(q) ||
-                        opp.company_name.toLowerCase().includes(q) ||
-                        formatOpportunityLocation(opp).toLowerCase().includes(q);
-                      if (!match) return false;
-                    }
+                    if (!matchesOpportunityFilters(opp)) return false;
                     if (allStatusFilter !== 'ALL') {
                       const el = eligibilityMap.get(opp.opportunity_id);
                       if (allStatusFilter === 'ELIGIBLE' && el?.status !== 'ELIGIBLE') return false;

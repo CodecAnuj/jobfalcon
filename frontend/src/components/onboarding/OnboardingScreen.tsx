@@ -36,11 +36,13 @@ import {
 interface OnboardingScreenProps {
   onProfileCreated: (profile: CandidateCareerProfile) => void;
   onExploreDemo?: () => void;
+  onExploreIndianDemo?: () => void;
 }
 
 export function OnboardingScreen({
   onProfileCreated,
   onExploreDemo,
+  onExploreIndianDemo,
 }: OnboardingScreenProps) {
   // Steps: 1 = Upload / Input, 2 = Review Profile Draft, 3 = Preferences & Confirm
   const [currentStep, setCurrentStep] = useState<number>(1);
@@ -298,6 +300,39 @@ Python, FastAPI, PostgreSQL, Docker, Go, Redis, TypeScript, Next.js, Git`;
     setResumeFile(null);
   };
 
+  const loadIndianSampleResume = () => {
+    const sample = `Aarav Sharma
+B.Tech Computer Science & Engineering (2026) | Backend & Full Stack Developer
+Bengaluru, India • aarav.sharma@example.in
+
+SUMMARY
+Final-year B.Tech CSE student in India with internship and project experience building FastAPI microservices, React + TypeScript dashboards, and PostgreSQL schemas. Seeking SDE-1 and Software Engineering Intern roles in India.
+
+EXPERIENCE
+Software Engineering Intern — FinStack India Pvt. Ltd. (May 2025 - Jul 2025)
+• Built asynchronous FastAPI endpoints and PostgreSQL queries for UPI reconciliation.
+• Containerized services with Docker and added automated pytest integration suites.
+
+PROJECTS
+Campus Placement & Coding Sandbox Platform
+• Full-stack placement portal with React, TypeScript, FastAPI, PostgreSQL, and Docker.
+
+EDUCATION
+B.Tech in Computer Science & Engineering — IIIT Bangalore (Expected 2026)
+
+SKILLS
+Python, FastAPI, React, TypeScript, PostgreSQL, Docker, SQL, Git`;
+
+    setResumeText(sample);
+    setDisplayName('Aarav Sharma');
+    handleNameChange('Aarav Sharma');
+    setAuthorizedCountries(['IN']);
+    setAllowedCategories(['FULL_TIME_JOB', 'INTERNSHIP']);
+    setPreferredLocationsStr('Bengaluru, India, Hyderabad, India, Pune, India, Remote');
+    setIsEnrolledStudent(true);
+    setResumeFile(null);
+  };
+
   const handleConfirmAndSave = async () => {
     setIsSubmitting(true);
     setErrorMessage(null);
@@ -492,18 +527,28 @@ Python, FastAPI, PostgreSQL, Docker, Go, Redis, TypeScript, Next.js, Git`;
 
                   {/* Or Paste Raw Text */}
                   <div className="space-y-2">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
                       <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
                         Or Paste Resume Text
                       </label>
-                      <button
-                        type="button"
-                        onClick={loadSampleResume}
-                        className="text-[11px] text-teal-600 dark:text-teal-400 hover:underline flex items-center gap-1"
-                      >
-                        <FileCode className="w-3 h-3" />
-                        <span>Load Sample Resume</span>
-                      </button>
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={loadIndianSampleResume}
+                          className="text-[11px] text-teal-600 dark:text-teal-400 hover:underline flex items-center gap-1 cursor-pointer font-medium"
+                        >
+                          <FileCode className="w-3 h-3" />
+                          <span>Load Indian Fresher Resume</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={loadSampleResume}
+                          className="text-[11px] text-zinc-500 hover:text-teal-600 dark:hover:text-teal-400 hover:underline flex items-center gap-1 cursor-pointer"
+                        >
+                          <FileCode className="w-3 h-3" />
+                          <span>Load US Sample</span>
+                        </button>
+                      </div>
                     </div>
                     <textarea
                       rows={5}
@@ -515,16 +560,27 @@ Python, FastAPI, PostgreSQL, Docker, Go, Redis, TypeScript, Next.js, Git`;
                   </div>
 
                   {/* Analyze Button */}
-                  <div className="pt-2 flex items-center justify-between">
-                    {onExploreDemo && (
-                      <button
-                        type="button"
-                        onClick={onExploreDemo}
-                        className="text-xs text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 underline"
-                      >
-                        Explore with demo profile
-                      </button>
-                    )}
+                  <div className="pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 flex-wrap">
+                      {onExploreIndianDemo && (
+                        <button
+                          type="button"
+                          onClick={onExploreIndianDemo}
+                          className="px-3 py-1.5 rounded-lg bg-teal-50 dark:bg-teal-950/50 border border-teal-200 dark:border-teal-800 text-xs font-semibold text-teal-700 dark:text-teal-300 hover:bg-teal-100 dark:hover:bg-teal-900/50 transition-colors cursor-pointer"
+                        >
+                          Try Indian Fresher Demo (Aarav)
+                        </button>
+                      )}
+                      {onExploreDemo && (
+                        <button
+                          type="button"
+                          onClick={onExploreDemo}
+                          className="text-xs text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 underline cursor-pointer"
+                        >
+                          Explore default demo
+                        </button>
+                      )}
+                    </div>
                     <button
                       type="button"
                       onClick={handleExtractFromResume}
